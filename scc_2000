@@ -1,0 +1,181 @@
+
+// ======================
+// ROI
+// ======================
+Map.centerObject(roi, 10);
+Map.addLayer(roi, {}, 'ROI');
+
+// ======================
+// LANDSAT 5 (IMPROVED COMPOSITE)
+// ======================
+var l5 = ee.ImageCollection("LANDSAT/LT05/C02/T1_L2");
+
+var image = l5
+  .filterBounds(roi)
+  .filterDate('2000-10-01', '2001-03-31') // better seasonal window
+  .filterMetadata('CLOUD_COVER', 'less_than', 10)
+  .median()
+  .clip(roi);
+
+// ======================
+// SCALE FACTOR
+// ======================
+function scale(img) {
+  var optical = img.select('SR_B.*')
+    .multiply(0.0000275)
+    .add(-0.2);
+  return img.addBands(optical, null, true);
+}
+
+image = scale(image);
+
+// ======================
+// INDICES (IMPROVED SET)
+// ======================
+
+// NDVI
+var ndvi = image.normalizedDifference(['SR_B4', 'SR_B3']).rename('NDVI');
+
+// NDBI
+var ndbi = image.normalizedDifference(['SR_B5', 'SR_B4']).rename('NDBI');
+
+// MNDWI
+var mndwi = image.normalizedDifference(['SR_B2', 'SR_B5']).rename('MNDWI');
+
+// SAVI (VERY IMPORTANT IMPROVEMENT)
+var savi = image.expression(
+  '((NIR - RED) / (NIR + RED + 0.5)) * 1.5', {
+    'NIR': image.select('SR_B4'),
+    'RED': image.select('SR_B3')
+}).rename('SAVI');
+
+// EVI (vegetation separation boost)
+var evi = image.expression(
+  '2.5 * ((NIR - RED) / (NIR + 6 * RED - 7.5 * BLUE + 1))', {
+    'NIR': image.select('SR_B4'),
+    'RED': image.select('SR_B3'),
+    'BLUE': image.select('SR_B1')
+}).rename('EVI');
+
+image = image.addBands([ndvi, ndbi, mndwi, savi, evi]);
+
+// ======================
+// TRAINING SAMPLES
+// ======================
+var samples = water
+  .merge(vegetation)
+  .merge(bareland)
+  .merge(buildup);
+
+// ======================
+// BANDS (EXPANDED FEATURE SET)
+// ======================
+var bands = [
+  'SR_B1','SR_B2','SR_B3','SR_B4',
+  'SR_B5','SR_B7',
+  'NDVI','NDBI','MNDWI',
+  'SAVI','EVI'
+];
+
+// ======================
+// TRAINING DATA
+// ======================
+var training = image.select(bands).sampleRegions({
+  collection: samples,
+  properties: ['Class'],
+  scale: 30
+});
+
+// ======================
+// TRAIN-TEST SPLIT
+// ======================
+var random = training.randomColumn();
+
+var trainSet = random.filter(ee.Filter.lt('random', 0.8));
+var testSet = random.filter(ee.Filter.gte('random', 0.8));
+
+// ======================
+// RANDOM FOREST (IMPROVED)
+// ======================
+var classifier = ee.Classifier.smileRandomForest({
+  numberOfTrees: 300
+}).train({
+  features: trainSet,
+  classProperty: 'Class',
+  inputProperties: bands
+});
+
+// ======================
+// CLASSIFICATION
+// ======================
+var classified = image.select(bands).classify(classifier);
+
+Map.addLayer(classified,
+  {min: 0, max: 3, palette: ['blue','green','yellow','red']},
+  'LULC 2000 Improved');
+
+// ======================
+// ACCURACY
+// ======================
+var validated = testSet.classify(classifier);
+
+var cm = validated.errorMatrix('Class', 'classification');
+
+print('Confusion Matrix', cm);
+print('Overall Accuracy', cm.accuracy());
+print('Kappa', cm.kappa());
+print('Producer Accuracy', cm.producersAccuracy());
+print('User Accuracy', cm.consumersAccuracy());
+
+// ======================
+// EXPORT
+// ======================
+Export.image.toDrive({
+  image: classified,
+  description: 'LULC_2000_RF_Improved',
+  folder: 'GEE_LULC',
+  fileNamePrefix: 'LULC_2000_RF_Improved',
+  region: roi,
+  scale: 30,
+  maxPixels: 1e13
+});
+
+// ======================
+// AREA CALCULATION
+// ======================
+
+// Pixel area image
+var pixelArea = ee.Image.pixelArea();
+
+// Function to calculate class area
+function getArea(classValue, className) {
+
+  var areaImage = pixelArea.updateMask(
+    classified.eq(classValue)
+  );
+
+  var area = areaImage.reduceRegion({
+    reducer: ee.Reducer.sum(),
+    geometry: roi,
+    scale: 30,
+    maxPixels: 1e13
+  });
+
+  // Convert square meters to square kilometers
+  var areaKm2 = ee.Number(area.get('area'))
+    .divide(1e6);
+
+  print(className + ' Area (km²):', areaKm2);
+}
+
+// ======================
+// CLASS AREA OUTPUT
+// ======================
+
+getArea(0, 'Water');
+
+getArea(1, 'Vegetation');
+
+getArea(2, 'Bareland');
+
+getArea(3, 'Built-up');
